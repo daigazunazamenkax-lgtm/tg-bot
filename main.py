@@ -363,6 +363,9 @@ def main_menu(user_id=None):
     kb = InlineKeyboardBuilder()
 
     kb.button(text="📦 Скачать сборку", callback_data="builds")
+    gw_on = GW_FLAG["active"]
+    if gw_on:
+        kb.button(text="🎉 Конкурс", callback_data="gw_open")
     kb.button(text="🎁 Бонусы", callback_data="bonuses")
     kb.button(text="👤 Профиль", callback_data="profile")
     kb.button(text="📢 Канал", url=CHANNEL_LINK)
@@ -372,10 +375,8 @@ def main_menu(user_id=None):
     if is_admin:
         kb.button(text="⚙️ Админ-панель", callback_data="admin_panel")
 
-    if is_admin:
-        kb.adjust(1, 2, 2, 1)
-    else:
-        kb.adjust(1, 2, 2)
+    layout = [1] + ([1] if gw_on else []) + [2, 2] + ([1] if is_admin else [])
+    kb.adjust(*layout)
 
     return kb.as_markup()
 
@@ -399,6 +400,7 @@ ADMIN_GROUPS = {
         ("📋 Задания", "admin_tasks"),
         ("🛒 Магазин", "admin_shop"),
         ("🎟 Промокоды", "admin_promos"),
+        ("🎉 Конкурсы", "admin_gw"),
         ("🎁 Награда за рефералов", "admin_reward"),
     ]),
     "settings": ("🔧 Настройки", [
@@ -3752,6 +3754,1486 @@ async def ref_command(message: Message):
     )
 
 
+# ======================================================================
+# 🎉 Конкурсы (розыгрыши)
+# ----------------------------------------------------------------------
+# Типы призов:
+#   channel - бот сам выдаёт ссылку в приватный канал (заявку одобряет автоматически)
+#   coins   - бот сам начисляет монеты
+#   manual  - приз вне бота: победитель получает твой контакт, тебе приходит список
+# Тексты (сам конкурс, сообщение победителю, итоги, анонс, контакт) правятся из админ-панели:
+#   ⚙️ Админ-панель → 💰 Экономика → 🎉 Конкурсы
+# ======================================================================
+
+# Публиковать итоги в основной канал (CHANNEL_ID). Поставь False, если не нужно.
+GW_POST_RESULTS = True
+
+MSK = timezone(timedelta(hours=3))
+GW_MAX_TEXT = 3500
+GW_FLAG = {"active": False}  # есть ли активный конкурс (для кнопки в главном меню)
+
+GW_TEXT_DEFAULTS = {
+    "gw_announce": (
+        "🎉 <b>Новый конкурс!</b>\n\n"
+        "{title}\n"
+        "Приз: {prize}\n"
+        "Итоги: {end} МСК"
+    ),
+    "gw_win_auto": (
+        "🏆 <b>Поздравляем! Ты победил в конкурсе «{title}»</b>\n\n"
+        "Приз: {prize}\n\n"
+        "{delivery}"
+    ),
+    "gw_win_manual": (
+        "🏆 <b>Поздравляем! Ты победил в конкурсе «{title}»</b>\n\n"
+        "Приз: {prize}\n\n"
+        "Напиши {contact} - он выдаст приз."
+    ),
+    "gw_results": (
+        "🏁 <b>Итоги конкурса «{title}»</b>\n\n"
+        "Победители:\n{winners}\n\n"
+        "Спасибо всем за участие! Включи уведомления о конкурсах в боте, "
+        "чтобы не пропустить следующий."
+    ),
+    "gw_contact": "",
+}
+
+GW_TEXT_MENU = {
+    "gw_announce": ("📣 Анонс (рассылка)", "{title} {prize} {end} {winners}"),
+    "gw_win_auto": ("🏆 Победителю: автовыдача", "{title} {prize} {delivery}"),
+    "gw_win_manual": ("🏆 Победителю: через ЛС", "{title} {prize} {contact}"),
+    "gw_results": ("🏁 Итоги (участникам и в канал)", "{title} {prize} {winners}"),
+    "gw_contact": ("📞 Контакт для выдачи призов", "@username - без плейсхолдеров"),
+}
+
+
+def init_giveaway_db():
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS giveaways (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        text TEXT NOT NULL,
+        prize_type TEXT NOT NULL,
+        prize_value TEXT NOT NULL,
+        winners_count INTEGER NOT NULL DEFAULT 1,
+        ends_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        name_tag TEXT,
+        bio_tag TEXT,
+        repeat_daily INTEGER DEFAULT 0,
+        created_at TEXT,
+        finished_at TEXT
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS giveaway_entries (
+        giveaway_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (giveaway_id, user_id)
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS giveaway_winners (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        giveaway_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        invite_link TEXT,
+        ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    ensure_column("users", "notify_giveaways", "INTEGER DEFAULT 0")
+    ensure_column("giveaways", "ref_tickets", "INTEGER DEFAULT 0")
+    ensure_column("giveaways", "ref_cap", "INTEGER DEFAULT 10")
+    db.commit()
+
+
+init_giveaway_db()
+
+
+# ---------- хелперы ----------
+
+GW_COLS = (
+    "id", "title", "text", "prize_type", "prize_value", "winners_count",
+    "ends_at", "status", "name_tag", "bio_tag", "repeat_daily",
+    "created_at", "ref_tickets", "ref_cap",
+)
+
+
+async def gw_get(gid):
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(f"SELECT {','.join(GW_COLS)} FROM giveaways WHERE id=?", (gid,))
+        row = lc.fetchone()
+    return dict(zip(GW_COLS, row)) if row else None
+
+
+async def gw_active_list():
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            f"SELECT {','.join(GW_COLS)} FROM giveaways WHERE status='active' ORDER BY ends_at"
+        )
+        rows = lc.fetchall()
+    return [dict(zip(GW_COLS, r)) for r in rows]
+
+
+async def gw_refresh_flag():
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT COUNT(*) FROM giveaways WHERE status='active'")
+        GW_FLAG["active"] = lc.fetchone()[0] > 0
+
+
+async def gw_count_entries(gid):
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT COUNT(*) FROM giveaway_entries WHERE giveaway_id=?", (gid,))
+        return lc.fetchone()[0]
+
+
+async def gw_tpl(key):
+    value = await get_setting(key)
+    return value if value else GW_TEXT_DEFAULTS.get(key, "")
+
+
+def gw_fill(tpl, **kw):
+    # простая подстановка {ключ}: фигурные скобки в тексте админа не ломают шаблон
+    for k, v in kw.items():
+        tpl = tpl.replace("{" + k + "}", str(v))
+    return tpl
+
+
+def fmt_msk(ts_utc):
+    try:
+        dt = datetime.strptime(ts_utc, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return dt.astimezone(MSK).strftime("%d.%m.%Y в %H:%M")
+    except Exception:
+        return str(ts_utc)
+
+
+def gw_prize_text(g):
+    if g["prize_type"] == "coins":
+        return f"{g['prize_value']} монет"
+    if g["prize_type"] == "channel":
+        return "доступ в приватный канал"
+    return g["prize_value"]
+
+
+def gw_type_label(g):
+    return {"channel": "🔒 канал", "coins": "🪙 монеты", "manual": "✉️ через ЛС"}.get(g["prize_type"], "?")
+
+
+def gw_text_vars(g, count):
+    return dict(
+        title=h(g["title"]),
+        prize=h(gw_prize_text(g)),
+        winners=g["winners_count"],
+        end=fmt_msk(g["ends_at"]),
+        participants=count,
+        name_tag=h(g["name_tag"] or ""),
+        bio_tag=h(g["bio_tag"] or ""),
+        ref_tickets=g.get("ref_tickets") or 0,
+        ref_cap=g.get("ref_cap") or 0,
+    )
+
+
+def gw_default_text(d):
+    """Шаблон текста конкурса под выбранные условия."""
+    nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
+    steps = [f'Подпишись на <a href="{CHANNEL_LINK}">канал</a>']
+    if d.get("name_tag"):
+        steps.append("Добавь в имя: <code>{name_tag}</code>")
+    if d.get("bio_tag"):
+        steps.append("Добавь в описание профиля (О себе): <code>{bio_tag}</code>")
+    steps.append("Нажми «Участвовать» ниже")
+
+    lines = [
+        "🎁 <b>{title}</b>",
+        "",
+        "◉ Приз: {prize}",
+        "◉ Победителей: {winners}",
+        "◉ Итоги: {end} МСК",
+        "◉ Участников: {participants}",
+        "",
+        "<b>Как участвовать:</b>",
+    ]
+    for i, s in enumerate(steps):
+        lines.append(f"{nums[i]} {s}")
+    if d.get("ref_tickets"):
+        lines += [
+            "",
+            "🎟 <b>Бонус-билеты:</b> за каждого приглашённого друга +{ref_tickets} к шансам "
+            "(засчитывается до {ref_cap} друзей). Друг должен впервые зайти в бота по твоей ссылке "
+            "во время конкурса и подписаться на канал. Ссылка - по кнопке «Пригласить друзей».",
+        ]
+    if d.get("name_tag") or d.get("bio_tag"):
+        lines += [
+            "",
+            "❗️ Имя и описание профиля должны стоять до конца розыгрыша - "
+            "бот проверяет профили автоматически. Убрал - участие не засчитывается.",
+        ]
+    return "\n".join(lines)
+
+
+def gw_parse_end(raw):
+    """Время по МСК -> строка UTC или None. Форматы: 26.11.2026 17:00 | 17:00 | +24ч | +3д"""
+    s = (raw or "").strip().lower()
+    now = datetime.now(MSK)
+    dt = None
+
+    m = re.fullmatch(r"\+(\d+)\s*(ч|h|д|d)?", s)
+    if m:
+        n = int(m.group(1))
+        dt = now + (timedelta(days=n) if m.group(2) in ("д", "d") else timedelta(hours=n))
+    else:
+        for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%y %H:%M"):
+            try:
+                dt = datetime.strptime(s, fmt).replace(tzinfo=MSK)
+                break
+            except ValueError:
+                pass
+        if dt is None:
+            m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+            if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+                dt = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+                if dt <= now:
+                    dt += timedelta(days=1)
+
+    if dt is None or dt <= now + timedelta(minutes=1):
+        return None
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def gw_label(uid, info):
+    info = info or {}
+    if info.get("username"):
+        return "@" + info["username"]
+    return f'<a href="tg://user?id={uid}">{h(info.get("name") or f"ID {uid}")}</a>'
+
+
+def _norm(s):
+    return " ".join((s or "").lower().split())
+
+
+async def gw_check_user(g, user_id, final=False):
+    """Проверка условий. Возвращает (причины_отказа, инфо). Пустой список = всё ок.
+    final=True - итоговая проверка: сбой самой проверки профиля не считается нарушением."""
+    reasons = []
+    info = {"username": None, "name": ""}
+
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT blacklisted FROM users WHERE user_id=?", (user_id,))
+        row = lc.fetchone()
+    if row and row[0] == 1:
+        reasons.append("ты в чёрном списке бота")
+
+    subscribed = await check_sub(user_id)
+    if not subscribed and final:
+        await asyncio.sleep(0.5)
+        subscribed = await check_sub(user_id)
+    if not subscribed:
+        reasons.append("подпишись на канал")
+
+    chat = None
+    for _ in range(2):
+        try:
+            chat = await bot.get_chat(user_id)
+            break
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(min(e.retry_after, 10) + 1)
+        except Exception:
+            await asyncio.sleep(0.3)
+
+    if chat is not None:
+        info["username"] = getattr(chat, "username", None)
+        info["name"] = " ".join(p for p in [getattr(chat, "first_name", None), getattr(chat, "last_name", None)] if p)
+        if g["name_tag"] and _norm(g["name_tag"]) not in _norm(info["name"]):
+            reasons.append(f"добавь в имя «{g['name_tag']}»")
+        if g["bio_tag"] and _norm(g["bio_tag"]) not in _norm(getattr(chat, "bio", None)):
+            reasons.append(f"добавь в описание профиля «{g['bio_tag']}»")
+    elif (g["name_tag"] or g["bio_tag"]) and not final:
+        reasons.append("не удалось проверить профиль, попробуй ещё раз")
+
+    return reasons, info
+
+
+# ---------- билеты за друзей ----------
+
+async def gw_friend_ids(g, uid):
+    """Друзья, подтверждённые (подписались на канал) уже ПОСЛЕ старта конкурса."""
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            """
+            SELECT r.referred_id FROM referrals r
+            JOIN users u ON u.user_id = r.referred_id
+            WHERE r.referrer_id=? AND r.confirmed=1 AND r.referred_id<>?
+              AND r.ts>=? AND COALESCE(u.blacklisted,0)=0
+            ORDER BY r.id
+            """,
+            (uid, uid, g.get("created_at") or "0000"),
+        )
+        return [r[0] for r in lc.fetchall()]
+
+
+async def gw_tickets(g, uid, verify=False):
+    """Билеты участника: 1 + ref_tickets за каждого друга (не больше ref_cap друзей).
+    verify=True - при подведении итогов проверяем, что друзья всё ещё подписаны на канал."""
+    per, cap = g.get("ref_tickets") or 0, g.get("ref_cap") or 0
+    if per <= 0 or cap <= 0:
+        return 1, 0
+    friends = await gw_friend_ids(g, uid)
+    if verify:
+        good = 0
+        for fid in friends:
+            if good >= cap:
+                break
+            if await check_sub(fid):
+                good += 1
+            await asyncio.sleep(BROADCAST_DELAY)
+        friends_n = good
+    else:
+        friends_n = min(len(friends), cap)
+    return 1 + per * friends_n, friends_n
+
+
+def gw_draw(tickets, n):
+    """Розыгрыш без повторов: шанс пропорционален числу билетов."""
+    rnd = random.SystemRandom()
+    pool = dict(tickets)
+    winners = []
+    while pool and len(winners) < n:
+        uids = list(pool)
+        pick = rnd.choices(uids, weights=[pool[u] for u in uids], k=1)[0]
+        winners.append(pick)
+        del pool[pick]
+    return winners
+
+
+# ---------- экран конкурса для пользователя ----------
+
+async def gw_render(g, user_id, warn=None):
+    count = await gw_count_entries(g["id"])
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?", (g["id"], user_id))
+        joined = lc.fetchone() is not None
+        lc.execute("SELECT notify_giveaways FROM users WHERE user_id=?", (user_id,))
+        row = lc.fetchone()
+    notify = bool(row and row[0] == 1)
+
+    text = gw_fill(g["text"], **gw_text_vars(g, count))
+    kb = InlineKeyboardBuilder()
+
+    has_refs = (g.get("ref_tickets") or 0) > 0
+    if g["status"] == "active":
+        text += "\n\n— ✅ <b>Ты участвуешь.</b>" if joined else "\n\n— Ты пока <b>не участвуешь</b>."
+        if joined and has_refs:
+            tickets, friends_n = await gw_tickets(g, user_id)
+            text += f"\n🎟 Твои билеты: <b>{tickets}</b> (друзей засчитано: {friends_n}/{g['ref_cap']})"
+        if warn:
+            text += "\n\n⚠️ <b>Не получилось:</b>\n" + "\n".join(f"• {h(w)}" for w in warn)
+        kb.button(text="✅ Ты участвуешь" if joined else "🎉 Участвовать!", callback_data=f"gw_join_{g['id']}")
+        if has_refs:
+            kb.button(text="🤝 Пригласить друзей (+билеты)", callback_data=f"gw_ref_{g['id']}")
+    else:
+        text += "\n\n— 🏁 Конкурс завершён."
+
+    kb.button(
+        text=("✅ " if notify else "❌ ") + "Уведомлять о конкурсах",
+        callback_data=f"gw_nt_{g['id']}",
+    )
+    kb.button(text="🔙 Назад", callback_data="main_menu")
+    kb.adjust(1)
+    return text, kb.as_markup()
+
+
+async def gw_show_open(callback):
+    user_id = callback.from_user.id
+    rows = await gw_active_list()
+
+    if len(rows) == 1:
+        text, kb = await gw_render(rows[0], user_id)
+        await show(callback, text, kb)
+        return
+
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT notify_giveaways FROM users WHERE user_id=?", (user_id,))
+        row = lc.fetchone()
+    notify = bool(row and row[0] == 1)
+
+    kb = InlineKeyboardBuilder()
+    for g in rows:
+        kb.button(text=f"🎁 {short_title(g['title'])}", callback_data=f"gw_v_{g['id']}")
+    kb.button(text=("✅ " if notify else "❌ ") + "Уведомлять о конкурсах", callback_data="gw_nt_0")
+    kb.button(text="🔙 Назад", callback_data="main_menu")
+    kb.adjust(1)
+
+    if rows:
+        text = "🎉 <b>Активные конкурсы</b>\n\nВыбери конкурс."
+    else:
+        text = (
+            "🎉 <b>Конкурсы</b>\n\nСейчас активных конкурсов нет.\n\n"
+            "Включи уведомления - пришлю сообщение, когда стартует новый."
+        )
+    await show(callback, text, kb.as_markup())
+
+
+@dp.callback_query(F.data == "gw_open")
+async def gw_open(callback: CallbackQuery):
+    reset_input_state(callback.from_user.id)
+    await callback.answer()
+    await gw_show_open(callback)
+
+
+@dp.callback_query(F.data.startswith("gw_v_"))
+async def gw_view(callback: CallbackQuery):
+    try:
+        gid = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    g = await gw_get(gid)
+    await callback.answer()
+    if not g or g["status"] == "cancelled":
+        await gw_show_open(callback)
+        return
+    text, kb = await gw_render(g, callback.from_user.id)
+    await show(callback, text, kb)
+
+
+@dp.callback_query(F.data.startswith("gw_nt_"))
+async def gw_notify_toggle(callback: CallbackQuery):
+    try:
+        gid = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT notify_giveaways FROM users WHERE user_id=?", (user_id,))
+        row = lc.fetchone()
+        if row is None:
+            await callback.answer("Сначала запусти бота командой /start.", show_alert=True)
+            return
+        new = 0 if row[0] == 1 else 1
+        lc.execute("UPDATE users SET notify_giveaways=? WHERE user_id=?", (new, user_id))
+        db.commit()
+
+    await callback.answer("🔔 Буду сообщать о новых конкурсах" if new else "🔕 Уведомления выключены")
+
+    g = await gw_get(gid) if gid else None
+    if g and g["status"] != "cancelled":
+        text, kb = await gw_render(g, user_id)
+        await show(callback, text, kb)
+    else:
+        await gw_show_open(callback)
+
+
+@dp.callback_query(F.data.startswith("gw_ref_"))
+async def gw_ref_screen(callback: CallbackQuery):
+    try:
+        gid = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    g = await gw_get(gid)
+    await callback.answer()
+    if not g or g["status"] != "active" or not (g.get("ref_tickets") or 0):
+        await gw_show_open(callback)
+        return
+    uid = callback.from_user.id
+    link = f"https://t.me/{await get_bot_username()}?start=ref_{uid}"
+    tickets, friends_n = await gw_tickets(g, uid)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔙 К конкурсу", callback_data=f"gw_v_{gid}")
+    kb.adjust(1)
+    await show(
+        callback,
+        "🤝 <b>Бонус-билеты за друзей</b>\n\n"
+        f"За каждого друга: <b>+{g['ref_tickets']}</b> к шансам (до {g['ref_cap']} друзей).\n"
+        "Друг считается, если он <b>впервые</b> зашёл в бота по твоей ссылке уже после старта конкурса "
+        "и подписался на канал. К итогам он должен быть всё ещё подписан.\n\n"
+        f"Твоя ссылка (нажми, чтобы скопировать):\n<code>{h(link)}</code>\n\n"
+        f"Сейчас: друзей {friends_n}/{g['ref_cap']} · билетов {tickets}",
+        kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("gw_join_"))
+async def gw_join(callback: CallbackQuery):
+    try:
+        gid = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    user_id = callback.from_user.id
+
+    g = await gw_get(gid)
+    if not g or g["status"] != "active":
+        await callback.answer("Этот конкурс уже завершён.", show_alert=True)
+        return
+
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,))
+        known = lc.fetchone() is not None
+    if not known:
+        await callback.answer("Сначала запусти бота командой /start.", show_alert=True)
+        return
+
+    reasons, _info = await gw_check_user(g, user_id)
+    if reasons:
+        await callback.answer("❌ Не все условия выполнены")
+        text, kb = await gw_render(g, user_id, warn=reasons)
+        await show(callback, text, kb)
+        return
+
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            "INSERT OR IGNORE INTO giveaway_entries (giveaway_id, user_id) VALUES (?, ?)",
+            (gid, user_id),
+        )
+        new_entry = lc.rowcount > 0
+        db.commit()
+
+    await callback.answer("✅ Ты участвуешь!" if new_entry else "✅ Всё в порядке, ты участвуешь")
+    text, kb = await gw_render(g, user_id)
+    await show(callback, text, kb)
+
+
+# ---------- завершение конкурса ----------
+
+async def gw_send_many(user_ids, text, reply_markup=None):
+    for uid in user_ids:
+        await safe_send(uid, text, reply_markup=reply_markup)
+        await asyncio.sleep(BROADCAST_DELAY)
+
+
+def gw_contact_button(contact):
+    contact = (contact or "").strip()
+    url = None
+    if contact.startswith("@") and len(contact) > 1:
+        url = "https://t.me/" + contact[1:]
+    elif contact.startswith("https://t.me/"):
+        url = contact
+    if not url:
+        return None
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✉️ Написать", url=url)
+    return kb.as_markup()
+
+
+async def gw_announce(g, admin_id):
+    """Рассылка анонса тем, кто включил уведомления о конкурсах. Возвращает число адресатов."""
+    ids = await get_ids_where(
+        "notify_giveaways=1 AND COALESCE(blacklisted,0)=0 AND COALESCE(bot_blocked,0)=0"
+    )
+    if not ids:
+        return 0
+    text = gw_fill(await gw_tpl("gw_announce"), **gw_text_vars(g, 0))
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎉 Участвовать", callback_data=f"gw_v_{g['id']}")
+    spawn(run_broadcast(admin_id, ids, text, reply_markup=kb.as_markup()))
+    return len(ids)
+
+
+async def gw_create(d, announce):
+    now_s = now_utc_str()
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            """
+            INSERT INTO giveaways
+            (title, text, prize_type, prize_value, winners_count, ends_at, status,
+             name_tag, bio_tag, repeat_daily, created_at, ref_tickets, ref_cap)
+            VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                d["title"], d["text"], d["type"], str(d["value"]), d["winners"], d["ends_at"],
+                d.get("name_tag") or "", d.get("bio_tag") or "", 1 if d.get("repeat") else 0, now_s,
+                int(d.get("ref_tickets") or 0), int(d.get("ref_cap") or 10),
+            ),
+        )
+        gid = lc.lastrowid
+        db.commit()
+    await gw_refresh_flag()
+    g = await gw_get(gid)
+    sent_to = 0
+    if announce:
+        sent_to = await gw_announce(g, ADMINS[0])
+    return gid, sent_to
+
+
+async def gw_finish(gid):
+    # атомарно «захватываем» конкурс, чтобы не подвести итоги дважды
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("UPDATE giveaways SET status='finishing' WHERE id=? AND status='active'", (gid,))
+        taken = lc.rowcount > 0
+        db.commit()
+    if not taken:
+        return
+
+    g = await gw_get(gid)
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute("SELECT user_id FROM giveaway_entries WHERE giveaway_id=?", (gid,))
+        entry_ids = [r[0] for r in lc.fetchall()]
+
+    # итоговая проверка: кто убрал тег / отписался - выбывает
+    valid, dropped, infos = [], [], {}
+    for uid in entry_ids:
+        try:
+            reasons, info = await gw_check_user(g, uid, final=True)
+        except Exception:
+            reasons, info = [], {"username": None, "name": ""}
+        infos[uid] = info
+        (dropped if reasons else valid).append(uid)
+        await asyncio.sleep(BROADCAST_DELAY)
+
+    tickets = {}
+    for uid in valid:
+        try:
+            tickets[uid], _fn = await gw_tickets(g, uid, verify=True)
+        except Exception:
+            tickets[uid] = 1
+    total_tickets = sum(tickets.values())
+    winners = gw_draw(tickets, g["winners_count"]) if valid else []
+
+    contact = ((await get_setting("gw_contact")) or "").strip()
+    contact_html = h(contact) if contact else f'<a href="tg://user?id={ADMINS[0]}">администратору</a>'
+    contact_kb = gw_contact_button(contact)
+
+    prize = h(gw_prize_text(g))
+    tvars = dict(title=h(g["title"]), prize=prize)
+    report_lines = []
+
+    for uid in winners:
+        status, link, err = "manual", None, None
+        try:
+            if g["prize_type"] == "coins":
+                async with db_lock:
+                    db.execute("UPDATE users SET coins=coins+? WHERE user_id=?", (int(g["prize_value"]), uid))
+                    db.commit()
+                status = "delivered"
+            elif g["prize_type"] == "channel":
+                invite = await bot.create_chat_invite_link(
+                    int(g["prize_value"]),
+                    name=f"giveaway-{gid}-{uid}",
+                    creates_join_request=True,
+                    expire_date=datetime.now(timezone.utc) + timedelta(days=7),
+                )
+                link = invite.invite_link
+                status = "sent"
+        except Exception as e:
+            status, err = "failed", str(e)[:120]
+
+        async with db_lock:
+            db.execute(
+                "INSERT INTO giveaway_winners (giveaway_id, user_id, status, invite_link) VALUES (?, ?, ?, ?)",
+                (gid, uid, status, link),
+            )
+            db.commit()
+
+        # сообщение победителю
+        markup = None
+        if status in ("manual", "failed"):
+            tpl = await gw_tpl("gw_win_manual")
+            msg = gw_fill(tpl, contact=contact_html, **tvars)
+            if status == "failed":
+                msg = (
+                    f"🏆 <b>Поздравляем! Ты победил в конкурсе «{tvars['title']}»</b>\n\n"
+                    f"Приз: {prize}\n\nПриз выдаётся вручную - напиши {contact_html}."
+                )
+            markup = contact_kb
+        else:
+            if status == "delivered":
+                delivery = "✅ Монеты уже начислены на твой баланс."
+            else:
+                delivery = (
+                    "Перейди по ссылке и отправь заявку на вступление - бот одобрит её автоматически "
+                    f"(ссылка действует 7 дней):\n{link}"
+                )
+            msg = gw_fill(await gw_tpl("gw_win_auto"), delivery=delivery, **tvars)
+        dm_status, _ = await safe_send(uid, msg, reply_markup=markup)
+        await asyncio.sleep(BROADCAST_DELAY)
+
+        mark = {"delivered": "✅ выдано", "sent": "🔗 ссылка отправлена", "manual": "✋ выдать вручную",
+                "failed": f"⚠️ ошибка выдачи ({err})"}[status]
+        if dm_status != "ok":
+            mark += " · ⚠️ ЛС не доставлено"
+        tk = f" · 🎟 {tickets.get(uid, 1)}" if g["ref_tickets"] else ""
+        report_lines.append(f"• {gw_label(uid, infos.get(uid))} (ID {uid}){tk} - {mark}")
+
+    async with db_lock:
+        db.execute(
+            "UPDATE giveaways SET status='finished', finished_at=? WHERE id=?", (now_utc_str(), gid)
+        )
+        db.commit()
+
+    # отчёт админам
+    checked = f"Прошли проверку: {len(valid)}"
+    if g["ref_tickets"]:
+        checked += f" (билетов всего: {total_tickets})"
+    report = (
+        f"🏁 <b>Конкурс «{h(g['title'])}» завершён</b>\n\n"
+        f"Участвовало: {len(entry_ids)}\n"
+        f"{checked}\n"
+        f"Выбыли (убрали тег / отписались): {len(dropped)}\n\n"
+    )
+    report += ("<b>Победители:</b>\n" + "\n".join(report_lines)) if report_lines else "Победителей нет - никто не прошёл проверку."
+    for admin_id in ADMINS:
+        await safe_send(admin_id, report)
+
+    # итоги участникам и в канал
+    if winners:
+        winners_text = "\n".join(f"{i}. {gw_label(u, infos.get(u))}" for i, u in enumerate(winners, 1))
+    else:
+        winners_text = "в этот раз победителей нет"
+    results = gw_fill(await gw_tpl("gw_results"), winners=winners_text, **tvars)
+
+    others = [u for u in valid if u not in winners]
+    if others:
+        spawn(gw_send_many(others, results))
+    if dropped:
+        spawn(gw_send_many(
+            dropped,
+            f"ℹ️ Конкурс «{tvars['title']}» завершён. Твоё участие не засчитано: "
+            "на момент подведения итогов условия не были выполнены.",
+        ))
+    if GW_POST_RESULTS:
+        try:
+            await bot.send_message(CHANNEL_ID, results, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception:
+            pass
+
+    # ежедневный конкурс: сразу запускаем следующий
+    if g["repeat_daily"]:
+        try:
+            end_dt = datetime.strptime(g["ends_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            now_dt = datetime.now(timezone.utc)
+            while end_dt <= now_dt + timedelta(minutes=5):
+                end_dt += timedelta(days=1)
+            await gw_create(
+                dict(
+                    title=g["title"], text=g["text"], type=g["prize_type"], value=g["prize_value"],
+                    winners=g["winners_count"], ends_at=end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    name_tag=g["name_tag"], bio_tag=g["bio_tag"], repeat=True,
+                    ref_tickets=g["ref_tickets"], ref_cap=g["ref_cap"],
+                ),
+                announce=True,
+            )
+        except Exception as e:
+            print("giveaway repeat error:", e)
+
+    await gw_refresh_flag()
+
+
+async def giveaway_loop():
+    # конкурсы, зависшие в 'finishing' после перезапуска бота
+    async with db_lock:
+        db.execute(
+            "UPDATE giveaways SET status='active' WHERE status='finishing' "
+            "AND id NOT IN (SELECT giveaway_id FROM giveaway_winners)"
+        )
+        db.execute("UPDATE giveaways SET status='finished' WHERE status='finishing'")
+        db.commit()
+    await gw_refresh_flag()
+
+    while True:
+        try:
+            async with db_lock:
+                lc = db.cursor()
+                lc.execute("SELECT id FROM giveaways WHERE status='active' AND ends_at<=?", (now_utc_str(),))
+                due = [r[0] for r in lc.fetchall()]
+            for gid in due:
+                spawn(gw_finish(gid))
+        except Exception as e:
+            print("giveaway loop error:", e)
+        await asyncio.sleep(20)
+
+
+async def gw_handle_join_request(request, invite_link):
+    """Заявка в канал по ссылке-призу из конкурса: одобряем автоматически."""
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            """
+            SELECT w.id FROM giveaway_winners w
+            JOIN giveaways g ON g.id = w.giveaway_id
+            WHERE w.user_id=? AND w.invite_link=? AND w.status='sent' AND g.prize_value=?
+            ORDER BY w.id DESC LIMIT 1
+            """,
+            (request.from_user.id, invite_link, str(request.chat.id)),
+        )
+        row = lc.fetchone()
+    if not row:
+        return False
+    try:
+        await bot.approve_chat_join_request(request.chat.id, request.from_user.id)
+    except Exception:
+        return False
+    async with db_lock:
+        db.execute("UPDATE giveaway_winners SET status='delivered' WHERE id=?", (row[0],))
+        db.commit()
+    try:
+        await bot.send_message(request.from_user.id, "✅ Заявка одобрена. Приз из конкурса выдан, добро пожаловать!")
+    except Exception:
+        pass
+    return True
+
+
+# ======================================================================
+# Админка конкурсов
+# ======================================================================
+
+async def gw_admin_screen():
+    async with db_lock:
+        lc = db.cursor()
+        lc.execute(
+            f"""
+            SELECT {','.join('g.' + c for c in GW_COLS)},
+                   (SELECT COUNT(*) FROM giveaway_entries e WHERE e.giveaway_id=g.id)
+            FROM giveaways g WHERE g.status='active' ORDER BY g.ends_at
+            """
+        )
+        active = lc.fetchall()
+        lc.execute(
+            "SELECT id, title, finished_at, "
+            "(SELECT COUNT(*) FROM giveaway_winners w WHERE w.giveaway_id=giveaways.id) "
+            "FROM giveaways WHERE status='finished' ORDER BY id DESC LIMIT 3"
+        )
+        finished = lc.fetchall()
+
+    text = "🎉 <b>Конкурсы</b>\n\n"
+    if active:
+        text += "<b>Активные:</b>\n"
+        for row in active:
+            g = dict(zip(GW_COLS, row[:-1]))
+            rep = " 🔁" if g["repeat_daily"] else ""
+            text += (
+                f"#{g['id']} {h(g['title'])}{rep}\n"
+                f"   {gw_type_label(g)} · {g['winners_count']} поб. · до {fmt_msk(g['ends_at'])} МСК · "
+                f"участников: {row[-1]}\n"
+            )
+    else:
+        text += "Активных конкурсов нет.\n"
+    if finished:
+        text += "\n<b>Последние завершённые:</b>\n"
+        for gid, title, fin, wc in finished:
+            text += f"#{gid} {h(title)} · победителей: {wc} · {fmt_date(fin)}\n"
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="➕ Создать конкурс", callback_data="gw_new")
+    if active:
+        kb.button(text="✏️ Изменить текст", callback_data="gw_pick_edit")
+        kb.button(text="⏹ Подвести итоги сейчас", callback_data="gw_pick_end")
+        kb.button(text="🚫 Отменить конкурс", callback_data="gw_pick_cancel")
+    kb.button(text="📝 Тексты бота", callback_data="gw_texts")
+    kb.button(text="🔙 Назад", callback_data="admin_g_economy")
+    kb.adjust(1)
+    return text, kb.as_markup()
+
+
+@dp.callback_query(F.data == "admin_gw")
+async def admin_gw(callback: CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return
+    user_states.pop(callback.from_user.id, None)
+    await callback.answer()
+    text, kb = await gw_admin_screen()
+    await show(callback, text, kb)
+
+
+@dp.callback_query(F.data == "gw_cancel")
+async def gw_cancel_flow(callback: CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return
+    user_states.pop(callback.from_user.id, None)
+    user_temp.pop(callback.from_user.id, None)
+    await callback.answer("Отменено")
+    text, kb = await gw_admin_screen()
+    await show(callback, text, kb)
+
+
+def gw_cancel_kb(extra=None):
+    kb = InlineKeyboardBuilder()
+    for text, data in (extra or []):
+        kb.button(text=text, callback_data=data)
+    kb.button(text="❌ Отмена", callback_data="gw_cancel")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ---------- мастер создания ----------
+
+@dp.callback_query(F.data == "gw_new")
+async def gw_new(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS:
+        return
+    user_states[uid] = "gw_title"
+    user_temp[uid] = {"gw": {}}
+    await callback.answer()
+    await show(
+        callback,
+        "🎉 <b>Новый конкурс · шаг 1</b>\n\nНазвание конкурса (видно в списках и в заголовке). "
+        "Например: <i>Ежедневный конкурс</i>",
+        gw_cancel_kb(),
+    )
+
+
+async def gw_ask_type(message_or_cb):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔒 Доступ в приватный канал (авто)", callback_data="gw_pt_channel")
+    kb.button(text="🪙 Монеты бота (авто)", callback_data="gw_pt_coins")
+    kb.button(text="✉️ Другой приз - выдам сам через ЛС", callback_data="gw_pt_manual")
+    kb.button(text="❌ Отмена", callback_data="gw_cancel")
+    kb.adjust(1)
+    text = (
+        "🎉 <b>Шаг 2 · приз</b>\n\n"
+        "🔒 канал и 🪙 монеты бот выдаёт сам.\n"
+        "✉️ всё остальное (деньги, аккаунты и т.д.): победитель получит твой контакт, "
+        "а тебе придёт список победителей."
+    )
+    if hasattr(message_or_cb, "from_user") and hasattr(message_or_cb, "data"):
+        await show(message_or_cb, text, kb.as_markup())
+    else:
+        await message_or_cb.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("gw_pt_"))
+async def gw_pick_type(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or "gw" not in user_temp.get(uid, {}):
+        await callback.answer()
+        return
+    ptype = callback.data[len("gw_pt_"):]
+    if ptype not in ("channel", "coins", "manual"):
+        await callback.answer()
+        return
+    user_temp[uid]["gw"]["type"] = ptype
+    user_states[uid] = "gw_pvalue"
+    await callback.answer()
+
+    if ptype == "channel":
+        async with db_lock:
+            lc = db.cursor()
+            lc.execute("SELECT DISTINCT target FROM shop_items WHERE item_type='channel'")
+            targets = [r[0] for r in lc.fetchall()]
+        extra = []
+        for t in targets[:4]:
+            title = t
+            try:
+                title = (await bot.get_chat(int(t))).title or t
+            except Exception:
+                pass
+            extra.append((f"📢 {short_title(title, 30)}", f"gw_pc_{t}"))
+        await show(
+            callback,
+            "🔒 <b>Шаг 3 · канал</b>\n\nВыбери канал из магазина или пришли его ID "
+            "(вида <code>-100…</code>). Бот должен быть админом канала с правом приглашать.",
+            gw_cancel_kb(extra),
+        )
+    elif ptype == "coins":
+        await show(callback, "🪙 <b>Шаг 3 · монеты</b>\n\nСколько монет получит <b>каждый</b> победитель? Число.", gw_cancel_kb())
+    else:
+        await show(
+            callback,
+            "✉️ <b>Шаг 3 · описание приза</b>\n\nЧто получит победитель? Например: <i>100 ₽ на карту</i>. "
+            "Это попадёт в {prize}.",
+            gw_cancel_kb(),
+        )
+
+
+async def gw_after_value(target, uid):
+    user_states[uid] = "gw_winners"
+    text = "🎉 <b>Шаг 4 · победители</b>\n\nСколько будет победителей? Число (1-1000)."
+    if hasattr(target, "data"):
+        await show(target, text, gw_cancel_kb())
+    else:
+        await target.answer(text, reply_markup=gw_cancel_kb(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("gw_pc_"))
+async def gw_pick_channel(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_pvalue":
+        await callback.answer()
+        return
+    user_temp[uid]["gw"]["value"] = callback.data[len("gw_pc_"):]
+    await callback.answer()
+    await gw_after_value(callback, uid)
+
+
+async def gw_ask_text(callback):
+    uid = callback.from_user.id
+    user_states[uid] = "gw_text"
+    await show(
+        callback,
+        "🎉 <b>Последний шаг · текст конкурса</b>\n\n"
+        "Пришли текст, который увидят участники. Форматирование Telegram (жирный, моно, ссылки) сохранится.\n\n"
+        "Подстановки: <code>{title} {prize} {winners} {end} {participants} {name_tag} {bio_tag} "
+        "{ref_tickets} {ref_cap}</code> - подставятся сами и будут обновляться.\n"
+        "Внизу бот сам допишет «Ты участвуешь / не участвуешь» и число билетов.\n\n"
+        "Или нажми «Шаблон» - возьму готовый текст под твои условия, потом его можно изменить.",
+        gw_cancel_kb([("📄 Шаблон", "gw_tpl")]),
+    )
+
+
+@dp.callback_query(F.data.startswith("gw_rep_"))
+async def gw_pick_repeat(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_repeat":
+        await callback.answer()
+        return
+    user_temp[uid]["gw"]["repeat"] = callback.data.endswith("_1")
+    user_states[uid] = "gw_reft"
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Без бонусов", callback_data="gw_rt_0")
+    for n in (1, 2, 3, 5):
+        kb.button(text=f"+{n} за друга", callback_data=f"gw_rt_{n}")
+    kb.button(text="❌ Отмена", callback_data="gw_cancel")
+    kb.adjust(1, 4, 1)
+    await callback.answer()
+    await show(
+        callback,
+        "🎟 <b>Шаг 9 · билеты за друзей</b>\n\n"
+        "Сколько <b>дополнительных билетов</b> получает участник за каждого приглашённого друга? "
+        "У каждого участника уже есть 1 билет, шанс на победу пропорционален числу билетов.\n\n"
+        "Друг засчитывается, только если он <b>впервые</b> зашёл в бота по реф-ссылке уже после старта "
+        "конкурса и подписался на канал (в конце бот проверит, что он не отписался).",
+        kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("gw_rt_"))
+async def gw_pick_ref_tickets(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_reft":
+        await callback.answer()
+        return
+    try:
+        n = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    d = user_temp[uid]["gw"]
+    d["ref_tickets"] = n
+    await callback.answer()
+    if n == 0:
+        d["ref_cap"] = 0
+        await gw_ask_text(callback)
+        return
+    user_states[uid] = "gw_refcap"
+    kb = InlineKeyboardBuilder()
+    for c in (3, 5, 10, 20, 50):
+        kb.button(text=f"до {c} друзей", callback_data=f"gw_rc_{c}")
+    kb.button(text="❌ Отмена", callback_data="gw_cancel")
+    kb.adjust(3, 2, 1)
+    await show(
+        callback,
+        "🎟 <b>Шаг 10 · потолок</b>\n\nСколько друзей максимум засчитывать одному человеку? "
+        "Потолок защищает от накруток: чем он ниже, тем меньше шансов у тех, кто привёл много ботов.",
+        kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("gw_rc_"))
+async def gw_pick_ref_cap(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_refcap":
+        await callback.answer()
+        return
+    try:
+        c = int(callback.data.rsplit("_", 1)[1])
+    except ValueError:
+        await callback.answer()
+        return
+    user_temp[uid]["gw"]["ref_cap"] = c
+    await callback.answer()
+    await gw_ask_text(callback)
+
+
+async def gw_show_confirm(target, uid):
+    d = user_temp[uid]["gw"]
+    g = dict(
+        title=d["title"], text=d["text"], prize_type=d["type"], prize_value=str(d["value"]),
+        winners_count=d["winners"], ends_at=d["ends_at"], name_tag=d.get("name_tag") or "",
+        bio_tag=d.get("bio_tag") or "", ref_tickets=d.get("ref_tickets") or 0, ref_cap=d.get("ref_cap") or 0,
+    )
+    preview = gw_fill(d["text"], **gw_text_vars(g, 0))
+
+    notes = []
+    if d["type"] == "manual" and not ((await get_setting("gw_contact")) or "").strip():
+        notes.append("⚠️ Контакт для выдачи не задан - победителям уйдёт ссылка на твой профиль. "
+                     "Лучше задать @username: Конкурсы → Тексты бота.")
+    if d["type"] == "channel":
+        notes.append("ℹ️ Победителю уйдёт одноразовая ссылка с заявкой, бот одобрит её сам.")
+    ids_n = await count_where("notify_giveaways=1 AND COALESCE(blacklisted,0)=0 AND COALESCE(bot_blocked,0)=0")
+
+    text = (
+        "🎉 <b>Проверь конкурс</b>\n\n"
+        f"Приз: {h(gw_prize_text(g))} ({gw_type_label(g)}) × {d['winners']}\n"
+        f"Итоги: {fmt_msk(d['ends_at'])} МСК\n"
+        f"Имя: {h(d.get('name_tag') or '—')} · Описание: {h(d.get('bio_tag') or '—')}\n"
+        f"Повтор каждый день: {'да' if d.get('repeat') else 'нет'}\n"
+        + (f"Билеты за друга: +{d['ref_tickets']} (до {d['ref_cap']} друзей)\n" if d.get("ref_tickets") else "Билеты за друзей: выкл\n")
+        + ("\n".join(notes) + "\n" if notes else "")
+        + "\n— — — Так увидят участники — — —\n\n" + preview
+    )
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🚀 Запустить и оповестить ({ids_n})", callback_data="gw_go_1")
+    kb.button(text="🔇 Запустить без рассылки", callback_data="gw_go_0")
+    kb.button(text="❌ Отмена", callback_data="gw_cancel")
+    kb.adjust(1)
+    await target.answer(text, reply_markup=kb.as_markup(), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "gw_tpl")
+async def gw_use_template(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_text":
+        await callback.answer()
+        return
+    d = user_temp[uid]["gw"]
+    d["text"] = gw_default_text(d)
+    user_states[uid] = "gw_confirm"
+    await callback.answer()
+    await gw_show_confirm(callback.message, uid)
+
+
+@dp.callback_query(F.data.startswith("gw_go_"))
+async def gw_launch(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS or user_states.get(uid) != "gw_confirm":
+        await callback.answer()
+        return
+    d = user_temp.get(uid, {}).get("gw")
+    if not d:
+        await callback.answer()
+        return
+    announce = callback.data.endswith("_1")
+    user_states.pop(uid, None)
+    user_temp.pop(uid, None)
+    await callback.answer("Запускаю…")
+
+    gid, sent_to = await gw_create(d, announce)
+    note = f"\n📣 Анонс отправляется {sent_to} подписчикам уведомлений." if announce and sent_to else ""
+    await callback.message.answer(f"✅ Конкурс #{gid} запущен.{note}")
+    text, kb = await gw_admin_screen()
+    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+# ---------- выбор конкурса: изменить текст / завершить / отменить ----------
+
+@dp.callback_query(F.data.startswith("gw_pick_"))
+async def gw_pick(callback: CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return
+    action = callback.data[len("gw_pick_"):]
+    titles = {"edit": "✏️ Какому конкурсу изменить текст?", "end": "⏹ Какой конкурс завершить сейчас?",
+              "cancel": "🚫 Какой конкурс отменить?"}
+    if action not in titles:
+        await callback.answer()
+        return
+    rows = await gw_active_list()
+    kb = InlineKeyboardBuilder()
+    for g in rows:
+        kb.button(text=f"#{g['id']} {short_title(g['title'], 30)}", callback_data=f"gw_ask_{action}_{g['id']}")
+    kb.button(text="🔙 Назад", callback_data="admin_gw")
+    kb.adjust(1)
+    await callback.answer()
+    await show(callback, titles[action], kb.as_markup())
+
+
+@dp.callback_query(F.data.startswith("gw_ask_"))
+async def gw_ask(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS:
+        return
+    _, _, action, gid_s = callback.data.split("_", 3)
+    g = await gw_get(int(gid_s))
+    if not g or g["status"] != "active":
+        await callback.answer("Конкурс уже не активен.", show_alert=True)
+        return
+    await callback.answer()
+
+    if action == "edit":
+        user_states[uid] = "gw_edit_text"
+        user_temp[uid] = {"gw_id": g["id"]}
+        await show(
+            callback,
+            f"✏️ <b>Текст конкурса #{g['id']}</b>\n\nПришли новый текст одним сообщением "
+            "(форматирование сохранится).\nПодстановки: "
+            "<code>{title} {prize} {winners} {end} {participants} {name_tag} {bio_tag} {ref_tickets} {ref_cap}</code>\n\n"
+            "Текущий текст пришлю следующим сообщением - его удобно скопировать и поправить.",
+            gw_cancel_kb(),
+        )
+        await callback.message.answer(g["text"], parse_mode=None)
+        return
+
+    word = "Подвести итоги сейчас" if action == "end" else "Отменить"
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"✅ Да: {word.lower()}", callback_data=f"gw_yes_{action}_{g['id']}")
+    kb.button(text="🔙 Нет", callback_data="admin_gw")
+    kb.adjust(1)
+    extra = ("\n\nБот проверит участников и выдаст призы прямо сейчас." if action == "end"
+             else "\n\nУчастники останутся без итогов, призы выдаваться не будут.")
+    await show(callback, f"❓ <b>{word}</b> конкурс #{g['id']} «{h(g['title'])}»?{extra}", kb.as_markup())
+
+
+@dp.callback_query(F.data.startswith("gw_yes_"))
+async def gw_yes(callback: CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return
+    _, _, action, gid_s = callback.data.split("_", 3)
+    gid = int(gid_s)
+    g = await gw_get(gid)
+    if not g or g["status"] != "active":
+        await callback.answer("Конкурс уже не активен.", show_alert=True)
+        return
+
+    if action == "end":
+        await callback.answer("Подвожу итоги…")
+        await show(callback, f"⏳ Подвожу итоги конкурса #{gid}. Отчёт придёт отдельным сообщением.", None)
+        spawn(gw_finish(gid))
+        return
+
+    async with db_lock:
+        db.execute("UPDATE giveaways SET status='cancelled', finished_at=? WHERE id=? AND status='active'",
+                   (now_utc_str(), gid))
+        db.commit()
+    await gw_refresh_flag()
+    await callback.answer("Отменён")
+    text, kb = await gw_admin_screen()
+    await show(callback, text, kb)
+
+
+# ---------- тексты бота ----------
+
+@dp.callback_query(F.data == "gw_texts")
+async def gw_texts(callback: CallbackQuery):
+    if callback.from_user.id not in ADMINS:
+        return
+    user_states.pop(callback.from_user.id, None)
+    kb = InlineKeyboardBuilder()
+    for key, (title, _hint) in GW_TEXT_MENU.items():
+        kb.button(text=title, callback_data=f"gw_tx_{key}")
+    kb.button(text="🔙 Назад", callback_data="admin_gw")
+    kb.adjust(1)
+    await callback.answer()
+    await show(
+        callback,
+        "📝 <b>Тексты конкурсов</b>\n\nЧто изменить? Сам текст конкретного конкурса меняется "
+        "кнопкой «✏️ Изменить текст» на предыдущем экране.",
+        kb.as_markup(),
+    )
+
+
+@dp.callback_query(F.data.startswith("gw_tx_"))
+async def gw_text_edit(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in ADMINS:
+        return
+    key = callback.data[len("gw_tx_"):]
+    if key not in GW_TEXT_MENU:
+        await callback.answer()
+        return
+    title, hint = GW_TEXT_MENU[key]
+    current = await gw_tpl(key)
+    user_states[uid] = "gw_set"
+    user_temp[uid] = {"gw_key": key}
+    await callback.answer()
+    await show(
+        callback,
+        f"{title}\n\nПришли новый текст одним сообщением. Подстановки: <code>{h(hint)}</code>\n"
+        "Чтобы вернуть стандартный текст - отправь «-».\n\nСейчас:",
+        gw_cancel_kb(),
+    )
+    await callback.message.answer(current or "(не задан)", parse_mode=None)
+
+
+# ---------- ввод текстом (мастер, правка текстов) ----------
+
+async def _gw_state_filter(message: Message):
+    return (
+        message.from_user is not None
+        and message.from_user.id in ADMINS
+        and str(user_states.get(message.from_user.id, "")).startswith("gw_")
+    )
+
+
+@dp.message(_gw_state_filter)
+async def gw_wizard(message: Message):
+    uid = message.from_user.id
+    state = user_states.get(uid)
+    txt = (message.text or "").strip()
+    d = user_temp.setdefault(uid, {}).setdefault("gw", {}) if state not in ("gw_edit_text", "gw_set") else None
+
+    if state in ("gw_confirm",):
+        await message.answer("Используй кнопки под превью выше или нажми «❌ Отмена».")
+        return
+
+    if state == "gw_title":
+        if not txt or len(txt) > 80:
+            await message.answer("❌ Название до 80 символов, текстом.")
+            return
+        d["title"] = txt
+        await gw_ask_type(message)
+        return
+
+    if state == "gw_pvalue":
+        ptype = d.get("type")
+        if ptype == "channel":
+            try:
+                chat_id = int(txt)
+                chat = await bot.get_chat(chat_id)
+            except Exception:
+                await message.answer("❌ Не нашёл канал. Пришли числовой ID (<code>-100…</code>), бот должен быть в канале админом.",
+                                     parse_mode="HTML")
+                return
+            d["value"] = str(chat_id)
+            await message.answer(f"✅ Канал: {h(getattr(chat, 'title', '') or chat_id)}", parse_mode="HTML")
+        elif ptype == "coins":
+            if not txt.isdigit() or not (0 < int(txt) <= 1_000_000):
+                await message.answer("❌ Число монет, например 100.")
+                return
+            d["value"] = int(txt)
+        else:
+            if not txt or len(txt) > 200:
+                await message.answer("❌ Описание приза до 200 символов.")
+                return
+            d["value"] = txt
+        await gw_after_value(message, uid)
+        return
+
+    if state == "gw_winners":
+        if not txt.isdigit() or not (1 <= int(txt) <= 1000):
+            await message.answer("❌ Число от 1 до 1000.")
+            return
+        d["winners"] = int(txt)
+        user_states[uid] = "gw_end"
+        await message.answer(
+            "🎉 <b>Шаг 5 · итоги</b>\n\nКогда подвести итоги? Время по МСК:\n"
+            "• <code>26.11.2026 17:00</code>\n• <code>17:00</code> - ближайшие 17:00\n"
+            "• <code>+24ч</code> или <code>+3д</code> - через столько-то",
+            reply_markup=gw_cancel_kb(), parse_mode="HTML",
+        )
+        return
+
+    if state == "gw_end":
+        ends = gw_parse_end(txt)
+        if not ends:
+            await message.answer("❌ Не понял время или оно уже прошло. Пример: <code>26.11.2026 17:00</code> или <code>+24ч</code>",
+                                 parse_mode="HTML")
+            return
+        d["ends_at"] = ends
+        user_states[uid] = "gw_nametag"
+        await message.answer(
+            "🎉 <b>Шаг 6 · тег в имени</b>\n\nЧто участник должен добавить в <b>имя</b> профиля "
+            "(например <code>@chapitosikboss</code>)? Бот проверит это при входе и ещё раз в конце.\n"
+            "Короткий тег надёжнее длинного (в имени максимум 64 символа). «-» - без этого условия.",
+            reply_markup=gw_cancel_kb(), parse_mode="HTML",
+        )
+        return
+
+    if state == "gw_nametag":
+        if len(txt) > 60:
+            await message.answer("❌ Слишком длинно, имя в Telegram до 64 символов.")
+            return
+        d["name_tag"] = "" if txt == "-" else txt
+        user_states[uid] = "gw_biotag"
+        await message.answer(
+            "🎉 <b>Шаг 7 · тег в описании</b>\n\nЧто добавить в <b>описание профиля</b> («О себе», до 70 символов)? "
+            "«-» - без этого условия.",
+            reply_markup=gw_cancel_kb(), parse_mode="HTML",
+        )
+        return
+
+    if state == "gw_biotag":
+        if len(txt) > 70:
+            await message.answer("❌ Слишком длинно, описание профиля до 70 символов.")
+            return
+        d["bio_tag"] = "" if txt == "-" else txt
+        user_states[uid] = "gw_repeat"
+        kb = InlineKeyboardBuilder()
+        kb.button(text="🔁 Да, каждый день", callback_data="gw_rep_1")
+        kb.button(text="Нет, один раз", callback_data="gw_rep_0")
+        kb.button(text="❌ Отмена", callback_data="gw_cancel")
+        kb.adjust(1)
+        await message.answer(
+            "🎉 <b>Шаг 8 · повтор</b>\n\nЗапускать такой же конкурс автоматически после каждых итогов "
+            "(следующий — через 24 часа)?",
+            reply_markup=kb.as_markup(), parse_mode="HTML",
+        )
+        return
+
+    if state in ("gw_repeat", "gw_reft", "gw_refcap"):
+        await message.answer("Выбери вариант кнопкой выше.")
+        return
+
+    if state == "gw_text":
+        html_text = (message.html_text or "").strip()
+        if not html_text or len(html_text) > GW_MAX_TEXT:
+            await message.answer(f"❌ Текст до {GW_MAX_TEXT} символов (с учётом разметки).")
+            return
+        d["text"] = html_text
+        user_states[uid] = "gw_confirm"
+        await gw_show_confirm(message, uid)
+        return
+
+    if state == "gw_edit_text":
+        gid = user_temp.get(uid, {}).get("gw_id")
+        html_text = (message.html_text or "").strip()
+        if not html_text or len(html_text) > GW_MAX_TEXT:
+            await message.answer(f"❌ Текст до {GW_MAX_TEXT} символов (с учётом разметки).")
+            return
+        async with db_lock:
+            db.execute("UPDATE giveaways SET text=? WHERE id=?", (html_text, gid))
+            db.commit()
+        user_states.pop(uid, None)
+        user_temp.pop(uid, None)
+        await message.answer(f"✅ Текст конкурса #{gid} обновлён.")
+        g = await gw_get(gid)
+        if g:
+            text, kb = await gw_render(g, uid)
+            await message.answer("Так он выглядит у участников:\n\n" + text, reply_markup=kb, parse_mode="HTML")
+        return
+
+    if state == "gw_set":
+        key = user_temp.get(uid, {}).get("gw_key")
+        if key not in GW_TEXT_MENU:
+            user_states.pop(uid, None)
+            return
+        if key == "gw_contact":
+            value = txt
+        else:
+            value = (message.html_text or "").strip()
+        if txt == "-":
+            await set_setting(key, None)
+            note = "✅ Вернул стандартный текст."
+        elif not value or len(value) > GW_MAX_TEXT:
+            await message.answer(f"❌ Текст до {GW_MAX_TEXT} символов.")
+            return
+        else:
+            await set_setting(key, value)
+            note = "✅ Сохранено."
+        user_states.pop(uid, None)
+        user_temp.pop(uid, None)
+        await message.answer(note)
+        return
+
+
 @dp.message()
 async def handle_text(message: Message):
 
@@ -4898,6 +6380,7 @@ async def on_shop_join_request(request: ChatJoinRequest):
         purchase = lc.fetchone()
 
     if not purchase:
+        await gw_handle_join_request(request, invite_link)
         return
 
     try:
@@ -5055,7 +6538,8 @@ async def main():
                 "my_chat_member"
             ]
         ),
-        daily_backup()
+        daily_backup(),
+        giveaway_loop()
     )
 
 
